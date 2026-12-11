@@ -150,12 +150,22 @@ def generate_synthetic_data(symbol: str, n: int = 5000, seed: int = 42,
     })
 
 
-def load_uploaded_csv(file_path: str) -> pd.DataFrame:
-    """Load an uploaded CSV and standardize it (supports original 'Time (EET)' format)."""
+def load_uploaded_csv(file_path, drop_zero_volume: bool = True) -> pd.DataFrame:
+    """Load an uploaded CSV and standardize it (supports original 'Time (EET)' format).
+
+    If the file has a Volume column, zero-volume bars (flat filler candles that some exports
+    insert during feed outages) are dropped when drop_zero_volume=True.
+    """
     try:
         df = pd.read_csv(file_path)
     except Exception as e:
         raise ValueError(f"Failed to read CSV file: {str(e)}")
+
+    df.columns = [str(c).strip() for c in df.columns]   # e.g. 'Volume ' -> 'Volume'
+    if drop_zero_volume and 'Volume' in df.columns:
+        vol = pd.to_numeric(df['Volume'], errors='coerce')
+        if (vol > 0).any():
+            df = df[vol > 0]
 
     if 'Time (EET)' in df.columns:
         time_col = 'Time (EET)'
@@ -169,7 +179,10 @@ def load_uploaded_csv(file_path: str) -> pd.DataFrame:
         if col not in df.columns:
             raise ValueError(f"Required column '{col}' not found in CSV.")
 
-    parsed = pd.to_datetime(df[time_col], errors='coerce')
+    try:   # fast path for the usual 'YYYY.MM.DD HH:MM:SS' export format
+        parsed = pd.to_datetime(df[time_col], format='%Y.%m.%d %H:%M:%S', errors='raise')
+    except Exception:
+        parsed = pd.to_datetime(df[time_col], errors='coerce')
     df = df.dropna(subset=[time_col]).copy()
     df['Time'] = parsed.dropna()
 
