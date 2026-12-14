@@ -16,11 +16,14 @@ from data_fetcher import (
 st.set_page_config(page_title="Multi-Strategy Trading Dashboard", layout="wide")
 
 STRATEGIES = ["SMA-Slope Pullback", "BOS/CHoCH Fibonacci", "School Run",
-              "2-Candle Momentum", "Turnaround Monday", "Little RZY"]
+              "2-Candle Momentum", "Turnaround Monday", "Little RZY",
+              "Psychological Levels", "NY Open 4th-Candle Breakout"]
 
 STRATEGY_HELP = {
     "2-Candle Momentum": "Two consecutive same-direction candles, each with body/range above the threshold. Entry at the 2nd close, stop beyond the 1st candle, fixed RR target. No entries when the 2nd candle closes in the Asian session (UTC hours).",
-    "Turnaround Monday": "Monday close < Friday close < Thursday close -> long at Monday close; exit at the first close above the prior day's high. Pick a variant (V1 = the original rules). Works on daily bars; intraday data is aggregated. 1R is defined as the 'Risk unit' % of price because the rules have no stop.",
+    "Turnaround Monday": "Monday close < Friday close < Thursday close -> long at Monday close. Exits: stop loss at 1R, a target at RR x 1R (RR is adjustable; 1 = a 1:1 trade), and the original rule (first close above the prior day's high). Pick a variant (V1 = original rules). Works on daily bars; intraday data is aggregated. Set the stop to 'None' to run the original rules with no stop.",
+    "Psychological Levels": "Round-number breakout (designed for 1H): a bar closing through a level (every 'spacing' price units) on the right side of the SMA, during London or New York hours, is entered at the close. Stop at the swing behind the break, target = RR x risk. Optional timed exit: at bar N a flat/losing trade exits, a winner has its stop moved to break-even. Backtested on gold only - the spacing for other instruments is a starting guess.",
+    "NY Open 4th-Candle Breakout": "Designed for 5-minute candles. Marks the high/low of the Nth candle after the New York open (09:30 ET); a candle closing above/below it is an entry, an opposite signal offsets and reverses, positions are held to the session end (16:00 ET). Trades about 2-3 times per session, so spread matters a lot. Needs 5-minute data (Upload CSV resampled to 5m, or the 5m interval).",
     "Little RZY": "Pivot-based measured-move trend strategy (port of the Pine script): trend from the last two pivot highs/lows, Bollinger %B stretch filter, ATR stop buffer, target = nearer of the measured move and the R cap. Signals fill at the next bar open.",
 }
 
@@ -505,30 +508,76 @@ def _monday_setup(v, i, use_sma, allow_shorts, wk, smamap):
     return 0, sma
 
 
+STOP_MODES = {
+    "Fixed % of price (1R)": "fixed",
+    "Monday low / high": "range",
+    "ATR multiple": "atr",
+    "None (original rules)": "none",
+}
+
+
+def _daily_atr(v, length=14):
+    pc = v["Close"].shift(1)
+    tr = pd.concat([v["High"] - v["Low"], (v["High"] - pc).abs(), (v["Low"] - pc).abs()], axis=1).max(axis=1)
+    return tr.rolling(length).mean().to_numpy()
+
+
+def _monday_risk(stop_mode, d, ent, low_i, high_i, atr_i, ru, atr_mult):
+    """Initial stop distance (price units) for a Monday entry, or NaN if it cannot be computed."""
+    if stop_mode == "fixed":
+        return ru * ent
+    if stop_mode == "range":                       # stop beyond Monday's low (long) / high (short)
+        raw = (ent - low_i) if d == 1 else (high_i - ent)
+        return max(raw, 0.25 * ru * ent)           # floor: avoids microscopic stops on tiny-range days
+    if stop_mode == "atr":
+        return atr_mult * atr_i if atr_i == atr_i else NAN
+    return NAN
+
+
 def run_backtest_monday(data, time_stop_days=0, be_pct=0.0, use_sma=False, allow_shorts=False,
-                        sma_weeks=200, risk_unit_pct=1.0, rollover_utc_hour=22):
-    """Turnaround Monday. Long: Mon<Fri<Thu closes -> buy Monday close. Exit at first close (Tue onward)
-    above the prior day's high. Optional: time stop (exit at the close from day N if in loss),
-    break-even stop (once +be_pct% in favour, stop = entry from the NEXT day), weekly-SMA filter
-    (long above / short below, shorts mirror the logic: Mon>Fri>Thu, exit on close below prior low)."""
+                        sma_weeks=200, risk_unit_pct=1.0, rollover_utc_hour=22,
+                        stop_mode="none", rr_target=0.0, atr_mult=1.0, atr_len=14, use_close_exit=True):
+    """Turnaround Monday. Long: Mon<Fri<Thu closes -> buy Monday close.
+    Exits (checked from Tuesday, in this order each day):
+      1. stop loss (initial stop = 1R; moves to entry once the break-even trigger has been hit on an earlier day)
+      2. target = entry + rr_target x 1R   (rr_target = 0 -> no target)
+      3. original rule: close above the prior day's high (shorts: below the prior day's low) [use_close_exit]
+      4. time stop: from day N, exit at the close if in loss
+    stop_mode: 'none' | 'fixed' (1R = risk_unit_pct % of price) | 'range' (Monday low/high) | 'atr' (atr_mult x daily ATR).
+    If a daily bar touches both stop and target the stop is assumed first; gaps fill at the open.
+    R = result / initial stop distance. With stop_mode='none' there is no real stop, so
+    R = return% / risk_unit_pct instead."""
     v = to_daily(data, rollover_utc_hour)
     n = len(v)
+    extra = ["Return %", "Exit Reason", "Days Held"]
     if n < 5:
-        return _finish([], ["Return %", "Exit Reason", "Days Held"])
+        return _finish([], extra)
     wk, smamap = _weekly_sma_map(v, sma_weeks)
     O, H, L, C = (v[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
+    ATR = _daily_atr(v, atr_len) if stop_mode == "atr" else np.full(n, NAN)
     ru = risk_unit_pct / 100.0
     rows = []; i = 2
     while i < n:
         d, sma = _monday_setup(v, i, use_sma, allow_shorts, wk, smamap)
         if d == 0:
             i += 1; continue
-        ent = C[i]; armed = False; ex = None
+        ent = C[i]
+        risk = _monday_risk(stop_mode, d, ent, L[i], H[i], ATR[i], ru, atr_mult)
+        if stop_mode != "none" and not (risk == risk and risk > 0):
+            i += 1; continue                       # stop distance not computable (e.g. ATR warm-up)
+        stop_px = ent - d * risk if stop_mode != "none" else NAN
+        tp = ent + d * risk * rr_target if (stop_mode != "none" and rr_target > 0) else NAN
+        armed = False; ex = None
         for j in range(i + 1, n):
             k = j - i
-            if armed and ((d == 1 and L[j] <= ent) or (d == -1 and H[j] >= ent)):
-                ex = (min(O[j], ent) if d == 1 else max(O[j], ent), "Break-even stop"); break
-            if (d == 1 and C[j] > H[j - 1]) or (d == -1 and C[j] < L[j - 1]):
+            s_eff = stop_px                        # effective stop today
+            if armed:
+                s_eff = ent if s_eff != s_eff else (max(s_eff, ent) if d == 1 else min(s_eff, ent))
+            if s_eff == s_eff and ((d == 1 and L[j] <= s_eff) or (d == -1 and H[j] >= s_eff)):
+                ex = (min(O[j], s_eff) if d == 1 else max(O[j], s_eff), "Break-even stop" if armed else "Stop loss"); break
+            if tp == tp and ((d == 1 and H[j] >= tp) or (d == -1 and L[j] <= tp)):
+                ex = (max(O[j], tp) if d == 1 else min(O[j], tp), "Target"); break
+            if use_close_exit and ((d == 1 and C[j] > H[j - 1]) or (d == -1 and C[j] < L[j - 1])):
                 ex = (C[j], "Close beyond prior-day extreme"); break
             if time_stop_days and k >= time_stop_days and ((d == 1 and C[j] < ent) or (d == -1 and C[j] > ent)):
                 ex = (C[j], f"{time_stop_days}-day time stop (in loss)"); break
@@ -538,17 +587,18 @@ def run_backtest_monday(data, time_stop_days=0, be_pct=0.0, use_sma=False, allow
             j = n - 1; ex = (C[j], "Open at end of data")
         px, why = ex
         ret = (px - ent) / ent * d
-        rows.append([v["Time"][i], v["Time"][j], "LONG" if d == 1 else "SHORT", ent, NAN, NAN, px,
-                     round(ret / ru, 3), round(ret * 100, 3), why, j - i])
+        r_mult = (px - ent) * d / risk if stop_mode != "none" else ret / ru
+        rows.append([v["Time"][i], v["Time"][j], "LONG" if d == 1 else "SHORT", ent, stop_px, tp, px,
+                     round(r_mult, 3), round(ret * 100, 3), why, j - i])
         i = j + 1
-    return _finish(rows, ["Return %", "Exit Reason", "Days Held"])
+    return _finish(rows, extra)
 
 
 def compute_signal_monday(data, use_sma=False, allow_shorts=False, sma_weeks=200, risk_unit_pct=1.0,
-                          rollover_utc_hour=22, **_ignored):
-    """Signal on the latest daily bar. Only Mondays can fire. Entry = Monday close; 'target' shows the
-    exit trigger level (close above Monday's high for longs / below Monday's low for shorts);
-    'stop' is a REFERENCE level at the risk unit - the strategy has no stop - used only for sizing."""
+                          rollover_utc_hour=22, stop_mode="none", rr_target=0.0, atr_mult=1.0, atr_len=14, **_ignored):
+    """Signal on the latest daily bar (only Mondays can fire). Entry = Monday close.
+    With a stop mode set, stop/target are the real levels (target = entry + RR x risk, or the exit trigger
+    level if RR = 0). With stop_mode='none' the stop is only a sizing reference at the risk unit."""
     v = to_daily(data, rollover_utc_hour)
     if len(v) < 5:
         return _empty_signal(None, "Not enough daily data.")
@@ -562,10 +612,20 @@ def compute_signal_monday(data, use_sma=False, allow_shorts=False, sma_weeks=200
     if d == 0:
         return _empty_signal(price, note or ("Last bar is not a qualifying Monday." if v["wd"][i] != 0 else "Monday pattern not met."))
     ru = risk_unit_pct / 100.0
-    stop = price * (1 - ru) if d == 1 else price * (1 + ru)
-    target = float(v["High"][i]) if d == 1 else float(v["Low"][i])
+    if stop_mode == "none":
+        stop = price * (1 - ru) if d == 1 else price * (1 + ru)
+        target = float(v["High"][i]) if d == 1 else float(v["Low"][i])
+        msg = "Entry at Monday close. Target = exit trigger level (close beyond it). Stop is a sizing reference only (no stop in the original rules)."
+    else:
+        atr_i = _daily_atr(v, atr_len)[i] if stop_mode == "atr" else NAN
+        risk = _monday_risk(stop_mode, d, price, float(v["Low"][i]), float(v["High"][i]), atr_i, ru, atr_mult)
+        if not (risk == risk and risk > 0):
+            return _empty_signal(price, "Stop distance not available yet (ATR warm-up).")
+        stop = price - d * risk
+        target = price + d * risk * rr_target if rr_target > 0 else (float(v["High"][i]) if d == 1 else float(v["Low"][i]))
+        msg = "Entry at Monday close with stop at 1R" + (f" and target at {rr_target:g}R." if rr_target > 0 else "; target = original exit trigger level.")
     return {"signal": "LONG" if d == 1 else "SHORT", "current_price": price, "entry": price, "stop": stop,
-            "target": target, "note": "Entry at Monday close. Target = exit trigger level (close beyond it). Stop is a reference for sizing only."}
+            "target": target, "note": msg}
 
 
 # ============================================================================
@@ -699,6 +759,222 @@ def compute_signal_rzy(data, **kw):
             "note": "Signal formed on the latest closed bar; the order would fill at the next open."}
 
 
+# ============================================================================
+# 4. PSYCHOLOGICAL LEVELS (round-number breakout, designed for 1H)
+# ============================================================================
+# Levels every `spacing` price units. A bar CLOSING through a level (previous close on the other side) with the close on the
+# right side of the SMA, during London or New York hours, is a signal in the break direction. Entry at that close.
+# Stop at the latest confirmed swing (pivot with `sw` bars each side) behind the break; target = RR x risk.
+# Optional timed exit: at the close of bar N after entry, a flat/losing trade exits, a winning trade has its stop moved to
+# break-even and runs to target.
+PSY_SPACING = {"XAUUSD": 100.0, "US30": 1000.0, "NAS100": 500.0, "SP500": 100.0,
+               "EURUSD": 0.01, "GBPUSD": 0.01, "AUDUSD": 0.01, "USDJPY": 1.0}
+PSY_EXTRA = ["Exit Reason", "Bars Held", "Level"]
+
+
+def _psy_prepare(data, sma_len, sw):
+    df = data.reset_index(drop=True)
+    o = df["Open"].to_numpy(float); h = df["High"].to_numpy(float)
+    l = df["Low"].to_numpy(float); c = df["Close"].to_numpy(float)
+    utc = _as_utc(df["Time"])
+    lon = utc.dt.tz_convert("Europe/London").dt.hour.to_numpy()
+    nyh = utc.dt.tz_convert("America/New_York").dt.hour.to_numpy()
+    ins = ((lon >= 8) & (lon < 17)) | ((nyh >= 8) & (nyh < 17))     # London / New York, 08:00-17:00 local, by bar open
+    hs = pd.Series(h); ls = pd.Series(l)
+    hl = hs.rolling(sw).max().shift(1).to_numpy(); hr = hs[::-1].rolling(sw).max().shift(1)[::-1].to_numpy()
+    ll = ls.rolling(sw).min().shift(1).to_numpy(); lr = ls[::-1].rolling(sw).min().shift(1)[::-1].to_numpy()
+    return dict(df=df, o=o, h=h, l=l, c=c, n=len(df), ins=ins, sma=pd.Series(c).rolling(sma_len).mean().to_numpy(),
+                pH=(h > hl) & (h >= hr), pL=(l < ll) & (l <= lr), start=max(sma_len, sw * 2 + 2))
+
+
+def _psy_signal(P, i, spacing, sw, lookback, buffer, use_sma, use_sessions):
+    """(direction, level, stop) if a valid signal fires on the close of bar i, else None."""
+    if i < P["start"]:
+        return None
+    c = P["c"]
+    kp = np.floor(c[i - 1] / spacing); k = np.floor(c[i] / spacing)
+    if k > kp:
+        d = 1; L = k * spacing
+    elif k < kp:
+        d = -1; L = (k + 1) * spacing
+    else:
+        return None
+    if use_sessions and not P["ins"][i]:
+        return None
+    if use_sma and not (c[i] > P["sma"][i] if d == 1 else c[i] < P["sma"][i]):
+        return None
+    sl = None
+    for j in range(i - sw, max(i - lookback, sw) - 1, -1):
+        if d == 1 and P["pL"][j] and P["l"][j] < L:
+            sl = P["l"][j] - buffer; break
+        if d == -1 and P["pH"][j] and P["h"][j] > L:
+            sl = P["h"][j] + buffer; break
+    if sl is None or (c[i] - sl) * d <= 0:
+        return None
+    return d, L, sl
+
+
+def _psy_exit(P, i, d, sl, tp, timed_bars, be_offset):
+    """Walk the bars after entry (close of bar i). Stop/target are checked first inside every bar (stop first if both).
+    With timed_bars > 0: at the close of bar i+timed_bars a flat/losing trade exits; a winning trade gets stop = entry (+offset)."""
+    o, h, l, c, n = P["o"], P["h"], P["l"], P["c"], P["n"]
+    ent = c[i]; stop = sl; armed = False
+    for j in range(i + 1, n):
+        O, H, Lw = o[j], h[j], l[j]
+        if d == 1:
+            if O <= stop: return j, O, ("Break-even stop (gap)" if armed else "Stop (gap)")
+            if O >= tp: return j, O, "Target (gap)"
+            if Lw <= stop: return j, stop, ("Break-even stop" if armed else "Stop")
+            if H >= tp: return j, tp, "Target"
+        else:
+            if O >= stop: return j, O, ("Break-even stop (gap)" if armed else "Stop (gap)")
+            if O <= tp: return j, O, "Target (gap)"
+            if H >= stop: return j, stop, ("Break-even stop" if armed else "Stop")
+            if Lw <= tp: return j, tp, "Target"
+        if timed_bars and not armed and j - i >= timed_bars:
+            if (d == 1 and c[j] <= ent) or (d == -1 and c[j] >= ent):
+                return j, c[j], "Time exit (loss)"
+            armed = True
+            stop = ent + be_offset if d == 1 else ent - be_offset
+    return n - 1, c[n - 1], "Open at end of data"
+
+
+def run_backtest_psych(data, spacing=100.0, sma_len=9, swing_bars=3, lookback=48, buffer=0.0, rr=2.0,
+                       use_sma=True, use_sessions=True, timed_bars=0, be_offset=0.0):
+    P = _psy_prepare(data, sma_len, swing_bars)
+    n = P["n"]
+    if n < P["start"] + 5:
+        return _finish([], PSY_EXTRA)
+    bar = _bar_delta(P["df"]["Time"]); times = pd.to_datetime(P["df"]["Time"]).to_numpy()
+    rows = []; i = P["start"]
+    while i < n:
+        sig = _psy_signal(P, i, spacing, swing_bars, lookback, buffer, use_sma, use_sessions)
+        if sig is None:
+            i += 1; continue
+        d, L, sl = sig; ent = P["c"][i]; risk = (ent - sl) * d; tp = ent + d * rr * risk
+        j, xp, why = _psy_exit(P, i, d, sl, tp, int(timed_bars), be_offset)
+        rows.append([pd.Timestamp(times[i]) + bar, pd.Timestamp(times[j]) + bar, "LONG" if d == 1 else "SHORT",
+                     ent, sl, tp, xp, round(float((xp - ent) * d / risk), 3), why, j - i, L])
+        i = j + 1
+    return _finish(rows, PSY_EXTRA)
+
+
+def compute_signal_psych(data, spacing=100.0, sma_len=9, swing_bars=3, lookback=48, buffer=0.0, rr=2.0,
+                         use_sma=True, use_sessions=True, timed_bars=0, be_offset=0.0, **_ignored):
+    P = _psy_prepare(data, sma_len, swing_bars)
+    n = P["n"]
+    if n < P["start"] + 5:
+        return _empty_signal(None, "Not enough bars.")
+    price = float(P["c"][-1])
+    sig = _psy_signal(P, n - 1, spacing, swing_bars, lookback, buffer, use_sma, use_sessions)
+    if sig is None:
+        return _empty_signal(price, f"No level break on the latest bar (levels every {spacing:g}).")
+    d, L, sl = sig; risk = (price - sl) * d
+    return {"signal": "LONG" if d == 1 else "SHORT", "current_price": price, "entry": price, "stop": sl,
+            "target": price + d * rr * risk,
+            "note": f"Close broke the {L:g} level; stop at the swing behind the break. (A trade may already be open from an earlier signal.)"}
+
+
+# ============================================================================
+# 5. NY-OPEN 4th-CANDLE BREAKOUT (designed for 5-minute candles)
+# ============================================================================
+# Mark the high/low of the Nth candle counted from the New York open. From the next candle on, a candle CLOSING above the
+# high is a long, below the low a short (entry at that close). An opposite signal offsets (closes) the open position and
+# reverses. Positions are held to the end of the session unless stopped. Time zone: data is converted to New York time.
+ORB_EXTRA = ["Exit Reason", "Session Date"]
+ORB_SL_MODES = {"Far side of the marked candle": "range", "Beyond the breakout candle": "breakout", "No stop (offset / session end only)": "none"}
+
+
+def _orb_prepare(data, open_h, open_m, end_h, end_m):
+    df = data.reset_index(drop=True)
+    utc = _as_utc(df["Time"])
+    ny = utc.dt.tz_convert("America/New_York").dt.tz_localize(None)
+    step = int(round(_bar_delta(df["Time"]).total_seconds() / 60.0))
+    return dict(df=df, o=df["Open"].to_numpy(float), h=df["High"].to_numpy(float), l=df["Low"].to_numpy(float),
+                c=df["Close"].to_numpy(float), tt=pd.to_datetime(df["Time"]).to_numpy(), n=len(df),
+                hm=(ny.dt.hour * 60 + ny.dt.minute).to_numpy(), date=ny.dt.normalize().to_numpy(),
+                dow=ny.dt.dayofweek.to_numpy(), step=step, open_hm=open_h * 60 + open_m, end_hm=end_h * 60 + end_m)
+
+
+def _orb_sessions(P, nth):
+    """Yield index arrays of each usable session (all first `nth` candles present)."""
+    hm, date, dow, step = P["hm"], P["date"], P["dow"], P["step"]
+    idx = np.flatnonzero((hm >= P["open_hm"]) & (hm < P["end_hm"]) & (dow < 5))
+    if len(idx) == 0 or step <= 0:
+        return
+    brk = np.flatnonzero(np.r_[True, date[idx][1:] != date[idx][:-1]])
+    ends = np.r_[brk[1:], len(idx)]
+    for s0, e0 in zip(brk, ends):
+        ii = idx[s0:e0]
+        if len(ii) <= nth or hm[ii][:nth].tolist() != [P["open_hm"] + step * q for q in range(nth)]:
+            continue
+        yield ii
+
+
+def run_backtest_orb(data, open_h=9, open_m=30, end_h=16, end_m=0, nth=4, sl_mode="range", max_entries=0):
+    P = _orb_prepare(data, open_h, open_m, end_h, end_m)
+    if P["n"] < 20 or P["step"] <= 0:
+        return _finish([], ORB_EXTRA)
+    o, h, l, c, tt, hm, date, step = P["o"], P["h"], P["l"], P["c"], P["tt"], P["hm"], P["date"], P["step"]
+    delta = pd.Timedelta(minutes=step); rows = []
+    for ii in _orb_sessions(P, nth):
+        p4 = ii[nth - 1]; H4, L4 = h[p4], l[p4]
+        pos = 0; ent = stop = risk = 0.0; etm = None; nent = 0
+        post = ii[nth:]
+        sday = str(pd.Timestamp(date[ii[0]]).date())
+
+        def close_trade(p, px, why, at_close):
+            rows.append([etm, pd.Timestamp(tt[p]) + (delta if at_close else pd.Timedelta(0)), "LONG" if pos == 1 else "SHORT",
+                         ent, stop, NAN, px, round(float((px - ent) * pos / risk), 3), why, sday])
+
+        for q, p in enumerate(post):
+            if pos != 0 and stop == stop:
+                if pos == 1 and o[p] <= stop: close_trade(p, o[p], "Stop (gap)", False); pos = 0
+                elif pos == 1 and l[p] <= stop: close_trade(p, stop, "Stop", False); pos = 0
+                elif pos == -1 and o[p] >= stop: close_trade(p, o[p], "Stop (gap)", False); pos = 0
+                elif pos == -1 and h[p] >= stop: close_trade(p, stop, "Stop", False); pos = 0
+            last = (q == len(post) - 1)
+            want = 1 if c[p] > H4 else (-1 if c[p] < L4 else 0)
+            if want != 0 and want != pos and not last:
+                if pos != 0:
+                    close_trade(p, c[p], "Opposite signal", True); pos = 0
+                if max_entries <= 0 or nent < max_entries:
+                    if sl_mode == "range":
+                        stp = L4 if want == 1 else H4; rk = (c[p] - stp) * want
+                    elif sl_mode == "breakout":
+                        stp = l[p] if want == 1 else h[p]; rk = (c[p] - stp) * want
+                    else:
+                        stp = NAN; rk = (c[p] - L4) if want == 1 else (H4 - c[p])
+                    if rk > 1e-9:
+                        pos = want; ent = c[p]; stop = stp; risk = rk; etm = pd.Timestamp(tt[p]) + delta; nent += 1
+        if pos != 0:
+            close_trade(ii[-1], c[ii[-1]], "Session end", True)
+    return _finish(rows, ORB_EXTRA)
+
+
+def compute_signal_orb(data, open_h=9, open_m=30, end_h=16, end_m=0, nth=4, sl_mode="range", max_entries=0, **_ignored):
+    P = _orb_prepare(data, open_h, open_m, end_h, end_m)
+    n = P["n"]
+    if n < 20 or P["step"] <= 0:
+        return _empty_signal(None, "Not enough data.")
+    c, h, l, hm, date, step = P["c"], P["h"], P["l"], P["hm"], P["date"], P["step"]
+    last = n - 1; price = float(c[last])
+    ii = np.flatnonzero((date == date[last]) & (hm >= P["open_hm"]) & (hm < P["end_hm"]))
+    if len(ii) == 0 or hm[ii[0]] != P["open_hm"]:
+        return _empty_signal(price, "The latest bar is outside the NY-open session (or its opening candle is missing).")
+    if len(ii) <= nth or hm[ii][:nth].tolist() != [P["open_hm"] + step * q for q in range(nth)]:
+        return _empty_signal(price, f"The {nth}th candle of the session has not closed yet.")
+    p4 = ii[nth - 1]; H4, L4 = h[p4], l[p4]
+    if hm[last] + step >= P["end_hm"]:
+        return _empty_signal(price, "Last candle of the session - no new entries.")
+    want = 1 if c[last] > H4 else (-1 if c[last] < L4 else 0)
+    if want == 0:
+        return _empty_signal(price, f"Inside the marked range: high {H4:g}, low {L4:g}.")
+    stp = (L4 if want == 1 else H4) if sl_mode in ("range", "none") else (l[last] if want == 1 else h[last])
+    return {"signal": "LONG" if want == 1 else "SHORT", "current_price": price, "entry": price, "stop": float(stp), "target": NAN,
+            "note": f"Close beyond the marked candle (high {H4:g} / low {L4:g}). Hold to session end; opposite signal reverses. (A position may already be open from earlier in the session.)"}
+
+
 # ===== CSV LOADER (for the "Upload CSV" data source) =====
 def _load_csv(file_bytes):
     """Read an OHLC CSV ('Time (EET)' or 'Time' + Open/High/Low/Close[/Volume]) into the standard format.
@@ -729,17 +1005,54 @@ def _load_csv(file_bytes):
     return df[["Time", "Open", "High", "Low", "Close"]].dropna().sort_values("Time").reset_index(drop=True)
 
 
+# ===== PRICE-SCALE & INSTRUMENT HELPERS =====
+# The SMA-Slope and School Run defaults (SLOPE_THRESHOLD 0.00025, MIN_RISK_PRICE 0.0003, buffer 0.0002) are in raw
+# price units tuned for FX around 1.10. On gold or an index (thousands / tens of thousands) they would be
+# meaningless, so they are scaled by (median close / REF_PRICE).
+REF_PRICE = 1.10
+
+
+def price_scale(df):
+    try:
+        s = float(df["Close"].median()) / REF_PRICE
+        return s if s > 0 else 1.0
+    except Exception:
+        return 1.0
+
+
+CSV_NAME_HINTS = [
+    (("USA30", "US30", "DJI", "DOW"), "US30"),
+    (("USATECH", "NAS100", "NAS", "NDX", "NQ"), "NAS100"),
+    (("USA500", "SP500", "SPX", "GSPC", "US500"), "SP500"),
+    (("XAU", "GOLD"), "XAUUSD"),
+    (("EURUSD",), "EURUSD"), (("GBPUSD",), "GBPUSD"), (("USDJPY",), "USDJPY"), (("AUDUSD",), "AUDUSD"),
+]
+
+
+def detect_instrument(filename):
+    """Guess the instrument from an uploaded file name (e.g. USA30IDXUSD_..., USATECHIDXUSD_..., USA500IDXUSD_...)."""
+    name = (filename or "").upper()
+    for keys, label in CSV_NAME_HINTS:
+        if any(k in name for k in keys):
+            return label
+    return None
+
+
 # ===== CACHED FETCH =====
 @st.cache_data(ttl=1800, show_spinner=False)
 def cached_fetch(symbol, interval, source):
     if source == "Live (yfinance)":
         return fetch_ohlcv(symbol, interval=interval)
     else:
-        freq = "h"
-        if interval == "15m": freq = "15min"
+        freq = "h"; n_bars = 5000
+        if interval == "5m": freq = "5min"; n_bars = 30000
+        elif interval == "15m": freq = "15min"
         elif interval == "30m": freq = "30min"
         elif interval == "1d": freq = "D"
-        return generate_synthetic_data(symbol, freq=freq)
+        syn = generate_synthetic_data(symbol, n=n_bars, freq=freq)
+        # align synthetic bars to the clock (real exports start exactly on :00/:05/...), needed by session-based strategies
+        syn["Time"] = pd.to_datetime(syn["Time"]).dt.floor("D" if freq == "D" else freq)
+        return syn
 
 
 RESAMPLE_RULES = {"As is": None, "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1D"}
@@ -768,7 +1081,7 @@ with st.sidebar:
     if strategy in STRATEGY_HELP:
         st.caption(STRATEGY_HELP[strategy])
     instrument = st.selectbox("Instrument", list(SUPPORTED_INSTRUMENTS.keys()))
-    interval = st.selectbox("Interval", ["15m", "30m", "1h", "1d"], index=2)
+    interval = st.selectbox("Interval", ["5m", "15m", "30m", "1h", "1d"], index=3)
 
     # defaults used by the original strategies
     scenario = None
@@ -780,7 +1093,13 @@ with st.sidebar:
         rr_target = st.number_input("RR Target", min_value=1.0, max_value=10.0, value=2.0, step=0.5)
     elif strategy == "School Run":
         rr_target = st.number_input("RR Target", min_value=1.0, max_value=10.0, value=2.0, step=0.5)
-    elif strategy == "2-Candle Momentum":
+    if strategy in ("SMA-Slope Pullback", "School Run"):
+        scale_thr = st.checkbox("Scale price thresholds to the instrument's price level", value=True,
+                                help="The default slope threshold / minimum risk / entry buffer are raw price values tuned for FX near 1.10. "
+                                     "Scaling keeps them proportionate on gold, JPY pairs and indices (US30, NAS100, SP500).")
+    else:
+        scale_thr = False
+    if strategy == "2-Candle Momentum":
         tc_body = st.slider("Min body / candle range", 0.30, 0.95, 0.60, 0.05)
         tc_rr = st.number_input("RR Target", min_value=0.5, max_value=10.0, value=1.5, step=0.5, key="tc_rr")
         tc_skip_asian = st.checkbox("Skip Asian session entries", value=True)
@@ -788,7 +1107,13 @@ with st.sidebar:
         tc_a_end = st.number_input("Asian session end (UTC hour)", min_value=0, max_value=23, value=9, step=1)
     elif strategy == "Turnaround Monday":
         mon_preset = st.selectbox("Variant", list(MONDAY_PRESETS.keys()))
-        mon_ru = st.number_input("Risk unit: 1R = % of price", min_value=0.1, max_value=10.0, value=1.0, step=0.1)
+        mon_ru = st.number_input("Stop distance / risk unit (% of price)", min_value=0.1, max_value=10.0, value=1.0, step=0.1,
+                                 help="Used as the stop distance (1R) for 'Fixed %', and to express R when the stop is set to None.")
+        mon_stop_label = st.selectbox("Stop loss", list(STOP_MODES.keys()), index=0,
+                                      help="Fixed %: stop at the risk unit below entry. Monday low/high: stop beyond Monday's extreme "
+                                           "(min 0.25 x risk unit). ATR: ATR x multiple. None = original rules with no stop.")
+        mon_rr = st.number_input("RR Target (target = RR x stop distance, 0 = no target)", min_value=0.0, max_value=10.0, value=1.0, step=0.5)
+        mon_close_exit = st.checkbox("Also exit on close beyond the prior day's high/low (original rule)", value=True)
         with st.expander("Advanced (override the variant)"):
             _pp = MONDAY_PRESETS[mon_preset]
             mon_ts = st.number_input("Time stop (days, 0 = off)", min_value=0, max_value=30, value=int(_pp["time_stop_days"]), step=1, key=f"mon_ts_{mon_preset}")
@@ -797,6 +1122,8 @@ with st.sidebar:
             mon_short = st.checkbox("Allow shorts below the SMA", value=bool(_pp["allow_shorts"]), key=f"mon_short_{mon_preset}")
             mon_weeks = st.number_input("SMA length (weeks)", min_value=10, max_value=400, value=200, step=10)
             mon_roll = st.number_input("Day rollover (UTC hour, intraday data)", min_value=0, max_value=23, value=22, step=1)
+            mon_atr_mult = st.number_input("ATR multiple (ATR stop)", min_value=0.1, max_value=10.0, value=1.0, step=0.1)
+            mon_atr_len = st.number_input("ATR length (days)", min_value=2, max_value=100, value=14, step=1)
     elif strategy == "Little RZY":
         rzy_mode = st.radio("Exhaustion counter", ["Fixed (counts swings)", "As written in Pine (counts bars)"])
         rzy_pl = st.number_input("Pivot lookback left", min_value=1, max_value=30, value=5, step=1)
@@ -808,6 +1135,34 @@ with st.sidebar:
         rzy_cap = st.number_input("Target cap (R, 0 = measured move only)", min_value=0.0, max_value=10.0, value=3.0, step=0.5)
         rzy_long = st.checkbox("Enable longs", value=True)
         rzy_short = st.checkbox("Enable shorts", value=True)
+    elif strategy == "Psychological Levels":
+        psy_spacing = st.number_input("Level spacing (price units)", min_value=0.0001, value=float(PSY_SPACING.get(instrument, 100.0)),
+                                      format="%.4f", key=f"psy_sp_{instrument}",
+                                      help="Round-number grid. Gold: 100 (4000, 4100...). The defaults for other instruments are untested guesses.")
+        psy_rr = st.number_input("RR Target", min_value=0.5, max_value=10.0, value=2.0, step=0.5, key="psy_rr")
+        psy_sma = st.number_input("SMA length", min_value=2, max_value=200, value=9, step=1)
+        psy_use_sma = st.checkbox("Require price on the right side of the SMA", value=True)
+        psy_sess = st.checkbox("Only London / New York sessions", value=True)
+        psy_sw = st.number_input("Swing pivot bars (each side)", min_value=1, max_value=10, value=3, step=1)
+        psy_lb = st.number_input("Swing look-back (bars)", min_value=10, max_value=200, value=48, step=1)
+        psy_buf = st.number_input("Stop buffer beyond swing (price units)", min_value=0.0, value=0.0, step=0.1)
+        with st.expander("Timed exit / break-even (optional)"):
+            psy_timed = st.checkbox("Enable timed exit", value=False,
+                                    help="At the close of bar N after entry: flat/losing -> exit; winning -> stop moves to break-even and runs to target. In the gold backtest this made results slightly worse.")
+            psy_tbars = st.number_input("Timed exit after N bars", min_value=5, max_value=500, value=100, step=5)
+            psy_be_off = st.number_input("Break-even offset (price units)", min_value=0.0, value=0.0, step=0.1)
+    elif strategy == "NY Open 4th-Candle Breakout":
+        orb_nth = st.number_input("Marked candle number (counted from the open)", min_value=1, max_value=12, value=4, step=1)
+        _c1, _c2 = st.columns(2)
+        orb_oh = _c1.number_input("NY open hour (ET)", min_value=0, max_value=23, value=9, step=1)
+        orb_om = _c2.number_input("NY open minute", min_value=0, max_value=59, value=30, step=5)
+        _c3, _c4 = st.columns(2)
+        orb_eh = _c3.number_input("Session end hour (ET)", min_value=0, max_value=23, value=16, step=1)
+        orb_em = _c4.number_input("Session end minute", min_value=0, max_value=59, value=0, step=5)
+        orb_sl = st.selectbox("Stop loss", list(ORB_SL_MODES.keys()), index=0,
+                              help="Far side: long stop at the marked candle's low, short stop at its high. Beyond the breakout candle: tighter, more trades. None: only the opposite signal / session end close the trade.")
+        orb_max = st.number_input("Max entries per session (0 = unlimited)", min_value=0, max_value=20, value=0, step=1,
+                                  help="1 = take only the first breakout of the day (best variant in the gold/US30 tests).")
     initial_capital = st.number_input("Initial Capital (R)", min_value=1000, value=100000, step=1000)
     risk_pct = st.number_input("Risk per Trade (%)", min_value=0.1, max_value=10.0, value=1.0, step=0.1)
     data_source = st.radio("Data Source", ["Live (yfinance)", "Synthetic", "Upload CSV"])
@@ -815,6 +1170,8 @@ with st.sidebar:
     resample_label = "As is"
     if data_source == "Upload CSV":
         uploaded = st.file_uploader("OHLC CSV (columns: Time (EET) or Time, Open, High, Low, Close)", type=["csv"])
+        if uploaded is not None and detect_instrument(uploaded.name):
+            st.caption(f"Detected instrument: **{detect_instrument(uploaded.name)}**")
         resample_label = st.selectbox("Resample to", list(RESAMPLE_RULES.keys()), index=0,
                                       help="Large 1-minute files: resample to 5m/15m/1h to keep the app fast. 'Time (EET)' is read as UTC+2.")
     run_btn = st.button("Run Backtest")
@@ -830,19 +1187,24 @@ if run_btn:
             st.error(f"Could not read the CSV: {e}")
             st.stop()
         interval_label = f"uploaded CSV, {resample_label}"
+        inst_label = detect_instrument(uploaded.name) or "CSV data"
     else:
         df = cached_fetch(instrument, interval, data_source)
         interval_label = interval
+        inst_label = instrument
     if df is None or len(df) == 0:
         st.error("Failed to fetch data. Try another interval or use Synthetic data.")
     else:
         if strategy == "SMA-Slope Pullback":
             p = dict(PARAMS[scenario]); p["SMA_PERIOD"] = int(sma_period); p["RR_TARGET"] = float(rr_target)
+            if scale_thr:
+                _s = price_scale(df); p["SLOPE_THRESHOLD"] *= _s; p["MIN_RISK_PRICE"] *= _s
             trades = run_backtest_sma_slope(df, p); signal = compute_signal_sma_slope(df, p)
         elif strategy == "BOS/CHoCH Fibonacci":
             trades = run_backtest_fib(df, window=10); signal = compute_signal_fib(df, window=10)
         elif strategy == "School Run":
-            trades = run_backtest_school_run(df, rr_target=float(rr_target)); signal = compute_signal_school_run(df, rr_target=float(rr_target))
+            _buf = 0.0002 * (price_scale(df) if scale_thr else 1.0)
+            trades = run_backtest_school_run(df, rr_target=float(rr_target), buffer=_buf); signal = compute_signal_school_run(df, rr_target=float(rr_target), buffer=_buf)
         elif strategy == "2-Candle Momentum":
             kw = dict(body_ratio=float(tc_body), rr=float(tc_rr), skip_asian=bool(tc_skip_asian),
                       asian_start=int(tc_a_start), asian_end=int(tc_a_end))
@@ -850,8 +1212,19 @@ if run_btn:
         elif strategy == "Turnaround Monday":
             kw = dict(time_stop_days=int(mon_ts), be_pct=float(mon_be), use_sma=bool(mon_sma),
                       allow_shorts=bool(mon_short and mon_sma), sma_weeks=int(mon_weeks),
-                      risk_unit_pct=float(mon_ru), rollover_utc_hour=int(mon_roll))
+                      risk_unit_pct=float(mon_ru), rollover_utc_hour=int(mon_roll),
+                      stop_mode=STOP_MODES[mon_stop_label], rr_target=float(mon_rr),
+                      atr_mult=float(mon_atr_mult), atr_len=int(mon_atr_len), use_close_exit=bool(mon_close_exit))
             trades = run_backtest_monday(df, **kw); signal = compute_signal_monday(df, **kw)
+        elif strategy == "Psychological Levels":
+            kw = dict(spacing=float(psy_spacing), sma_len=int(psy_sma), swing_bars=int(psy_sw), lookback=int(psy_lb), buffer=float(psy_buf),
+                      rr=float(psy_rr), use_sma=bool(psy_use_sma), use_sessions=bool(psy_sess),
+                      timed_bars=int(psy_tbars) if psy_timed else 0, be_offset=float(psy_be_off))
+            trades = run_backtest_psych(df, **kw); signal = compute_signal_psych(df, **kw)
+        elif strategy == "NY Open 4th-Candle Breakout":
+            kw = dict(open_h=int(orb_oh), open_m=int(orb_om), end_h=int(orb_eh), end_m=int(orb_em), nth=int(orb_nth),
+                      sl_mode=ORB_SL_MODES[orb_sl], max_entries=int(orb_max))
+            trades = run_backtest_orb(df, **kw); signal = compute_signal_orb(df, **kw)
         else:  # Little RZY
             kw = dict(pivot_left=int(rzy_pl), pivot_right=int(rzy_pr), max_age=int(rzy_age), use_bb=bool(rzy_bb),
                       stretch=float(rzy_stretch), stop_buf=float(rzy_buf), r_cap=float(rzy_cap),
@@ -861,7 +1234,9 @@ if run_btn:
 
         metrics = compute_metrics(trades)
         data_start = df["Time"].min(); data_end = df["Time"].max()
-        st.caption(f"Backtest data: **{data_start} → {data_end}** ({len(df)} bars, interval {interval_label}). Current signal from latest bar ({data_end}).")
+        st.caption(f"Backtest data: **{inst_label}**, **{data_start} → {data_end}** ({len(df)} bars, interval {interval_label}). Current signal from latest bar ({data_end}).")
+        if scale_thr:
+            st.caption(f"Price-based thresholds scaled x{price_scale(df):,.1f} for this instrument's price level (untick the sidebar option to use the raw defaults).")
 
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("Current Signal", signal["signal"])
@@ -880,6 +1255,13 @@ if run_btn:
             st.caption(signal["note"])
         if strategy == "Turnaround Monday" and len(trades) == 0:
             st.warning("No trades. Daily-bar strategies need enough history (the weekly-SMA variants need 200+ weeks, i.e. use 1d / 'max' history or an uploaded CSV).")
+        if strategy == "Psychological Levels" and len(trades) == 0:
+            st.warning("No trades. This strategy needs many hourly bars (years) and a level spacing that fits the price - use an uploaded CSV, or adjust the spacing.")
+        if strategy == "NY Open 4th-Candle Breakout":
+            if len(trades) == 0:
+                st.warning("No trades. This needs 5-minute (or finer) data covering the NY session: use 'Upload CSV' resampled to 5m, or interval 5m with Live data (about 60 days).")
+            else:
+                st.caption("Costs are not modelled. The test data showed ~2.5 trades per session, so realistic spread/slippage can remove the edge - check the Variants in the research workbook.")
         if strategy == "Little RZY" and rzy_mode.startswith("As written") and len(trades) < 10:
             st.info("The Pine script as written grows its exhaustion counter on every bar, so it only allows signals in the first few bars of a trend and trades very rarely. Switch to 'Fixed (counts swings)' to count swing structures instead.")
 
